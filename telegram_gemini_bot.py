@@ -1,9 +1,10 @@
+```python
 import logging
 import os
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from telegram import Update
+from telegram import Message, Update
 from telegram.constants import ChatAction
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -33,32 +34,39 @@ if not TELEGRAM_BOT_TOKEN or not GEMINI_API_KEY:
 
 genai_client = genai.Client(api_key=GEMINI_API_KEY)
 
-# Хранилище активных чатов в памяти: chat_id -> AsyncChat
-user_chats: dict[int, object] = {}
+# Хранилище активных чатов в памяти: session_key -> AsyncChat
+user_chats: dict[str, object] = {}
 
 
-def get_or_create_chat(chat_id: int):
-    if chat_id not in user_chats:
-        user_chats[chat_id] = genai_client.aio.chats.create(
+def get_or_create_chat(session_key: str):
+    if session_key not in user_chats:
+        user_chats[session_key] = genai_client.aio.chats.create(
             model=GEMINI_MODEL,
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
             ),
         )
-    return user_chats[chat_id]
+    return user_chats[session_key]
 
 
-async def send_long_message(update: Update, text: str) -> None:
-    if not text:
-        await update.message.reply_text("Модель вернула пустой ответ.")
-        return
-    for i in range(0, len(text), TELEGRAM_MAX_LENGTH):
-        await update.message.reply_text(text[i : i + TELEGRAM_MAX_LENGTH])
+async def send_long_reply(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    text: str,
+    business_connection_id: str | None = None,
+) -> None:
+    content = text or "Модель вернула пустой ответ."
+    for i in range(0, len(content), TELEGRAM_MAX_LENGTH):
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=content[i : i + TELEGRAM_MAX_LENGTH],
+            business_connection_id=business_connection_id,
+        )
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
-    user_chats.pop(chat_id, None)
+    user_chats.pop(f"dm:{chat_id}", None)
     await update.message.reply_text(
         "Привет! Я AI-бот на базе Gemini. Пиши любой вопрос — контекст диалога сохраняется.\n"
         "Команда /clear сбросит историю разговора."
@@ -67,35 +75,79 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def clear_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
-    user_chats.pop(chat_id, None)
+    user_chats.pop(f"dm:{chat_id}", None)
     await update.message.reply_text("Контекст диалога очищен. Начинаем с чистого листа.")
 
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.message.text:
-        return
-
-    chat_id = update.effective_chat.id
-    user_text = update.message.text
-
-    await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+async def process_incoming_text(
+    context: ContextTypes.DEFAULT_TYPE,
+    msg: Message,
+    session_key: str,
+    business_connection_id: str | None = None,
+) -> None:
+    await context.bot.send_chat_action(
+        chat_id=msg.chat_id,
+        action=ChatAction.TYPING,
+        business_connection_id=business_connection_id,
+    )
 
     try:
-        chat = get_or_create_chat(chat_id)
-        response = await chat.send_message(user_text)
-        await send_long_message(update, response.text or "")
+        chat = get_or_create_chat(session_key)
+        response = await chat.send_message(msg.text)
+        await send_long_reply(
+            context=context,
+            chat_id=msg.chat_id,
+            text=response.text or "",
+            business_connection_id=business_connection_id,
+        )
     except Exception as exc:
         logger.exception("Ошибка при обращении к Gemini API: %s", exc)
-        await update.message.reply_text(
-            "Не удалось получить ответ от Gemini API. Проверь ключ, квоты или попробуй позже."
+        await context.bot.send_message(
+            chat_id=msg.chat_id,
+            text="Не удалось получить ответ от Gemini API. Проверь ключ, квоты или попробуй позже.",
+            business_connection_id=business_connection_id,
         )
+
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if not msg or not msg.text:
+        return
+    await process_incoming_text(
+        context=context,
+        msg=msg,
+        session_key=f"dm:{msg.chat_id}",
+    )
+
+
+async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.business_message
+    if not msg or not msg.text:
+        return
+
+    # Не отвечаем на собственные исходящие сообщения владельца аккаунта
+    if msg.from_user and msg.from_user.id != msg.chat_id:
+        return
+
+    bc_id = msg.business_connection_id
+    await process_incoming_text(
+        context=context,
+        msg=msg,
+        session_key=f"biz:{bc_id}:{msg.chat_id}",
+        business_connection_id=bc_id,
+    )
 
 
 def main() -> None:
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("clear", clear_command))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(
+        MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, handle_message)
+    )
+    app.add_handler(
+        MessageHandler(filters.UpdateType.BUSINESS_MESSAGE & filters.TEXT, handle_business_message)
+    )
 
     webhook_base = os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL")
     if webhook_base:
@@ -116,3 +168,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+```
