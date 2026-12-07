@@ -1,4 +1,3 @@
-```python
 import logging
 import os
 from dotenv import load_dotenv
@@ -168,4 +167,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-```
