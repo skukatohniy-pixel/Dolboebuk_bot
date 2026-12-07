@@ -1,6 +1,8 @@
 import asyncio
 import logging
 import os
+import random
+import time
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -13,6 +15,9 @@ load_dotenv()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+# Через сколько секунд тишины сообщение считается "первым за долгое время" (1800 сек = 30 минут)
+LONG_GAP_SECONDS = int(os.getenv("LONG_GAP_SECONDS", "1800"))
 
 DEFAULT_SYSTEM_PROMPT = """Ты отвечаешь в личных чатах Telegram от моего лица. Веди себя как обычный парень в переписке с друзьями/знакомыми, не пались, что ты бот или ИИ.
 
@@ -67,8 +72,9 @@ if not TELEGRAM_BOT_TOKEN or not GEMINI_API_KEY:
 
 genai_client = genai.Client(api_key=GEMINI_API_KEY)
 
-# Хранилище активных чатов в памяти: session_key -> AsyncChat
+# Хранилище активных чатов и времени последнего сообщения: session_key -> ...
 user_chats: dict[str, object] = {}
+last_message_time: dict[str, float] = {}
 
 
 def get_or_create_chat(session_key: str):
@@ -117,24 +123,60 @@ async def send_long_reply(
         )
 
 
+async def build_gemini_input(msg: Message):
+    if msg.text:
+        return msg.text
+
+    if msg.voice:
+        tg_file = await msg.voice.get_file()
+        audio_bytes = bytes(await tg_file.download_as_bytearray())
+        return [
+            types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"),
+            "Собеседник отправил голосовое сообщение. Послушай и ответь в своём стиле.",
+        ]
+
+    if msg.video_note:
+        tg_file = await msg.video_note.get_file()
+        video_bytes = bytes(await tg_file.download_as_bytearray())
+        return [
+            types.Part.from_bytes(data=video_bytes, mime_type="video/mp4"),
+            "Собеседник отправил видеосообщение (кружок). Посмотри, послушай и ответь в своём стиле.",
+        ]
+
+    return None
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     user_chats.pop(f"dm:{chat_id}", None)
+    last_message_time.pop(f"dm:{chat_id}", None)
     await update.message.reply_text("Четам")
 
 
 async def clear_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     user_chats.pop(f"dm:{chat_id}", None)
+    last_message_time.pop(f"dm:{chat_id}", None)
     await update.message.reply_text("Ок забыл")
 
 
-async def process_incoming_text(
+async def process_incoming_message(
     context: ContextTypes.DEFAULT_TYPE,
     msg: Message,
     session_key: str,
     business_connection_id: str | None = None,
 ) -> None:
+    now = time.time()
+    prev_time = last_message_time.get(session_key)
+    last_message_time[session_key] = now
+
+    if prev_time is None or (now - prev_time) > LONG_GAP_SECONDS:
+        delay = random.uniform(55, 65)
+    else:
+        delay = random.uniform(5, 10)
+
+    await asyncio.sleep(delay)
+
     await context.bot.send_chat_action(
         chat_id=msg.chat_id,
         action=ChatAction.TYPING,
@@ -142,8 +184,11 @@ async def process_incoming_text(
     )
 
     try:
+        gemini_input = await build_gemini_input(msg)
+        if not gemini_input:
+            return
         chat = get_or_create_chat(session_key)
-        response = await chat.send_message(msg.text)
+        response = await chat.send_message(gemini_input)
         await send_long_reply(
             context=context,
             chat_id=msg.chat_id,
@@ -161,9 +206,9 @@ async def process_incoming_text(
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
-    if not msg or not msg.text:
+    if not msg or not (msg.text or msg.voice or msg.video_note):
         return
-    await process_incoming_text(
+    await process_incoming_message(
         context=context,
         msg=msg,
         session_key=f"dm:{msg.chat_id}",
@@ -172,7 +217,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.business_message
-    if not msg or not msg.text:
+    if not msg or not (msg.text or msg.voice or msg.video_note):
         return
 
     # Не отвечаем на собственные исходящие сообщения владельца аккаунта
@@ -180,7 +225,7 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
         return
 
     bc_id = msg.business_connection_id
-    await process_incoming_text(
+    await process_incoming_message(
         context=context,
         msg=msg,
         session_key=f"biz:{bc_id}:{msg.chat_id}",
@@ -189,14 +234,23 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
 
 
 def main() -> None:
-    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+    app = Application.builder().token(TELEGRAM_BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("clear", clear_command))
     app.add_handler(
-        MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, handle_message)
+        MessageHandler(
+            filters.UpdateType.MESSAGE
+            & (filters.TEXT | filters.VOICE | filters.VIDEO_NOTE)
+            & ~filters.COMMAND,
+            handle_message,
+        )
     )
     app.add_handler(
-        MessageHandler(filters.UpdateType.BUSINESS_MESSAGE & filters.TEXT, handle_business_message)
+        MessageHandler(
+            filters.UpdateType.BUSINESS_MESSAGE
+            & (filters.TEXT | filters.VOICE | filters.VIDEO_NOTE),
+            handle_business_message,
+        )
     )
 
     webhook_base = os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL")
