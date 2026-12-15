@@ -1,14 +1,22 @@
 import html
 import logging
 import os
+import re
 import sqlite3
 import time
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from telegram import Message, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.constants import ChatAction, ParseMode
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 load_dotenv()
 
@@ -26,7 +34,7 @@ DEFAULT_SUGGESTION_PROMPT = """Ты — мой личный помощник д�
 
 Правила моего стиля:
 - Спокойно, по-дружески, естественно и с лёгким юмором. Никакого мата, хамства и грубости.
-- Коротко и по-простому, как с телефона (1–2 коротких предложения или 2 короткие строки).
+- Коротко и по-простому, как с телефона (1–2 коротких предложения в одну строку).
 - Первое слово обычно с заглавной буквы, точки в конце не ставь, запятых по минимуму.
 - Никакого официоза, канцелярита и фраз вроде «Чем могу помочь?» или «Отличный вопрос».
 - Используй обычную разговорную лексику («четам», «щас», «прост», «тип», «норм», «варик», «хз», «окей») — умеренно и к месту.
@@ -36,7 +44,7 @@ DEFAULT_SUGGESTION_PROMPT = """Ты — мой личный помощник д�
 Если собеседник прислал голосовое или кружок — сначала в 1 строку напиши:
 Суть: <кратко, что он сказал или показал>
 
-Затем предложи ровно 3 варианта ответа в моём стиле:
+Затем предложи ровно 3 варианта ответа в моём стиле (каждый строго с новой строки):
 1) <короткий базовый вариант>
 2) <вариант чуть поразвёрнутее или с лёгким юмором>
 3) <ещё один естественный вариант под другой настрой>"""
@@ -83,6 +91,19 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS suggestions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bc_id TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                session_key TEXT NOT NULL,
+                reply_text TEXT NOT NULL,
+                sent INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL
             )
             """
         )
@@ -134,9 +155,40 @@ def load_history(session_key: str) -> list[types.Content]:
     ]
 
 
-def clear_history(session_key: str) -> None:
+def save_suggestion(bc_id: str, chat_id: int, session_key: str, reply_text: str) -> int:
     with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("DELETE FROM messages WHERE session_key = ?", (session_key,))
+        cursor = conn.execute(
+            """
+            INSERT INTO suggestions (bc_id, chat_id, session_key, reply_text, sent, created_at)
+            VALUES (?, ?, ?, ?, 0, ?)
+            """,
+            (bc_id, chat_id, session_key, reply_text, time.time()),
+        )
+        return int(cursor.lastrowid)
+
+
+def get_suggestion(suggestion_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        return conn.execute(
+            "SELECT bc_id, chat_id, session_key, reply_text, sent FROM suggestions WHERE id = ?",
+            (suggestion_id,),
+        ).fetchone()
+
+
+def mark_suggestion_sent(suggestion_id: int) -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("UPDATE suggestions SET sent = 1 WHERE id = ?", (suggestion_id,))
+
+
+def parse_reply_options(text: str) -> list[str]:
+    options: list[str] = []
+    for line in text.splitlines():
+        match = re.match(r"^\s*[1-3][).]\s+(.+)$", line)
+        if match:
+            option = match.group(1).strip()
+            if option:
+                options.append(option)
+    return options[:3]
 
 
 async def resolve_owner_chat_id(
@@ -201,24 +253,6 @@ async def build_gemini_input(msg: Message):
     return None, "", ""
 
 
-async def send_long_html(context: ContextTypes.DEFAULT_TYPE, chat_id: int, html_text: str) -> None:
-    if len(html_text) <= TELEGRAM_MAX_LENGTH:
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=html_text,
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-        )
-        return
-
-    for i in range(0, len(html_text), TELEGRAM_MAX_LENGTH):
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=html_text[i : i + TELEGRAM_MAX_LENGTH],
-            disable_web_page_preview=True,
-        )
-
-
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
     if not msg:
@@ -231,7 +265,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not OWNER_USERNAME or username == OWNER_USERNAME:
         set_setting("owner_chat_id", str(chat_id))
         await msg.reply_text(
-            "Чат привязан. Теперь я не отвечаю собеседникам сам — запоминаю переписку и сразу кидаю сюда лучшие варианты ответа."
+            "Чат привязан. Теперь я запоминаю переписку, кидаю сюда 3 варианта ответа и кнопки для мгновенной отправки."
         )
     else:
         await msg.reply_text("Четам")
@@ -305,9 +339,8 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
             history=history,
         )
         response = await chat.send_message(gemini_input)
-        suggestions = (response.text or "").strip()
+        suggestions_text = (response.text or "").strip()
 
-        # Сохраняем в память только реальное сообщение собеседника (без предложенных вариантов)
         save_history_message(session_key, "user", history_text)
 
         if not owner_chat_id:
@@ -316,16 +349,37 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
             )
             return
 
+        options = parse_reply_options(suggestions_text)
+        keyboard_rows = []
+        for idx, option in enumerate(options, start=1):
+            sug_id = save_suggestion(bc_id, msg.chat_id, session_key, option)
+            short_label = option if len(option) <= 28 else f"{option[:25]}..."
+            keyboard_rows.append(
+                [InlineKeyboardButton(f"Отправить {idx}: {short_label}", callback_data=f"send:{sug_id}")]
+            )
+
+        reply_markup = InlineKeyboardMarkup(keyboard_rows) if keyboard_rows else None
+
         chat_ref = format_chat_reference(msg)
         safe_preview = html.escape(preview_text)
-        safe_suggestions = html.escape(suggestions or "Не удалось сгенерировать варианты.")
+        safe_suggestions = html.escape(suggestions_text or "Не удалось сгенерировать варианты.")
 
         notification = (
             f"<b>Чат:</b> {chat_ref}\n"
             f"<b>Сообщение:</b> {safe_preview}\n\n"
             f"<b>Варианты ответа:</b>\n{safe_suggestions}"
         )
-        await send_long_html(context, owner_chat_id, notification)
+
+        if len(notification) > TELEGRAM_MAX_LENGTH:
+            notification = notification[: TELEGRAM_MAX_LENGTH - 3] + "..."
+
+        await context.bot.send_message(
+            chat_id=owner_chat_id,
+            text=notification,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=reply_markup,
+        )
     except Exception as exc:
         logger.exception("Ошибка при генерации подсказки: %s", exc)
         if owner_chat_id:
@@ -335,11 +389,60 @@ async def handle_business_message(update: Update, context: ContextTypes.DEFAULT_
             )
 
 
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data:
+        return
+
+    try:
+        suggestion_id = int(query.data.split(":", 1)[1])
+    except (IndexError, ValueError):
+        await query.answer("Некорректная кнопка", show_alert=True)
+        return
+
+    row = get_suggestion(suggestion_id)
+    if not row:
+        await query.answer("Вариант устарел (сервер перезагружался).", show_alert=True)
+        return
+
+    bc_id, target_chat_id, session_key, reply_text, already_sent = row
+    if already_sent:
+        await query.answer("Этот ответ уже отправлен.", show_alert=True)
+        return
+
+    try:
+        await context.bot.send_message(
+            chat_id=target_chat_id,
+            text=reply_text,
+            business_connection_id=bc_id,
+        )
+        mark_suggestion_sent(suggestion_id)
+        save_history_message(session_key, "model", reply_text)
+
+        await query.answer("Отправлено!")
+        if query.message:
+            old_html = query.message.text_html or html.escape(query.message.text or "")
+            updated_text = f"{old_html}\n\n<b>✅ Отправлено:</b> {html.escape(reply_text)}"
+            if len(updated_text) <= TELEGRAM_MAX_LENGTH:
+                await query.edit_message_text(
+                    text=updated_text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=None,
+                )
+            else:
+                await query.edit_message_reply_markup(reply_markup=None)
+    except Exception as exc:
+        logger.exception("Ошибка при отправке ответа по кнопке: %s", exc)
+        await query.answer("Не удалось отправить сообщение собеседнику.", show_alert=True)
+
+
 def main() -> None:
     init_db()
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("clear", clear_command))
+    app.add_handler(CallbackQueryHandler(handle_callback, pattern=r"^send:\d+$"))
     app.add_handler(
         MessageHandler(
             filters.UpdateType.MESSAGE
